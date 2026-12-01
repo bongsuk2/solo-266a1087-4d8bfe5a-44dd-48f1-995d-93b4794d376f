@@ -40,6 +40,12 @@ services:
       # Shared egress quota for this restore run, in bytes.
       GSB_ORIGIN_BUDGET_BYTES: "1048576"
       GSB_ORIGIN_TIMEOUT_SECONDS: "30"
+      # Staged origin blocks live here (bounded temp space), never in the
+      # read-only restore media mount.
+      GSB_STAGING_DIR: /tmp/gsb-staging
+      # Total staged bytes allowed at once.  A new origin fetch must fit one
+      # whole block here before the origin is contacted.
+      GSB_STAGING_BUDGET_BYTES: "1048576"
     volumes:
       - ./data:/data:ro
     ports:

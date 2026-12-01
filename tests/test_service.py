@@ -13,7 +13,9 @@ from app.errors import (
     OriginChecksumMismatch,
     OriginTruncated,
     QuotaExhausted,
+    StagingExhausted,
 )
+from app.staging import StagingPool
 from app.store import NearStore, RestoreService
 from common.manifest import parse_manifest
 from tests.conftest import make_bytes
@@ -37,6 +39,8 @@ def manifest_for(blocks: int = 2):
 
 
 class FakeOrigin:
+    """Plays the origin stream interface: chunks in, failures injected."""
+
     def __init__(self, manifest, *, delay: float = 0.0) -> None:
         self.manifest = manifest
         self.delay = delay
@@ -44,7 +48,9 @@ class FakeOrigin:
         self.fail_with: Exception | None = None
         self.bytes_before_failure = 0
 
-    async def fetch_block(self, restore_point, spec, *, on_bytes_read, chunk_size=None):
+    async def stream_block(
+        self, restore_point, spec, *, on_bytes_read, consume, chunk_size=None
+    ):
         self.calls.append((restore_point, spec.index))
         if self.delay:
             await asyncio.sleep(self.delay)
@@ -53,20 +59,22 @@ class FakeOrigin:
             reported = min(self.bytes_before_failure, len(data))
             if reported:
                 on_bytes_read(reported)
+                await consume(data[:reported])
             raise self.fail_with
         on_bytes_read(len(data))
-        if hashlib.sha256(data).hexdigest() != spec.sha256:
-            raise OriginChecksumMismatch("bad digest")
-        return data
+        await consume(data)
 
 
-def build_service(tmp_path: Path, *, budget: int = 1_000_000, delay: float = 0.0):
+def build_service(
+    tmp_path: Path, *, budget: int = 1_000_000, delay: float = 0.0
+):
     manifest = manifest_for()
     origin = FakeOrigin(manifest, delay=delay)
     service = RestoreService(
         near_store=NearStore(tmp_path / "local"),
         ledger=EgressLedger(budget),
         origin=origin,  # type: ignore[arg-type]
+        staging=StagingPool(tmp_path / "staging", 16 * 1024 * 1024),
     )
     return manifest, origin, service
 
@@ -91,6 +99,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_fetch(tmp_path):
     assert origin.calls == [("rp", 0)]
     assert service.in_flight_fetches == 0
     assert service.ledger.snapshot().used_bytes == BLOCK
+    assert service.staging.snapshot().reserved_bytes == 0
 
 
 async def test_waiter_can_join_after_initiator_gone(tmp_path):
@@ -141,6 +150,41 @@ async def test_truncation_charges_only_delivered_bytes(tmp_path):
     snapshot = service.ledger.snapshot()
     assert snapshot.used_bytes == 1000
     assert snapshot.remaining_bytes == BLOCK - 1000
+    # The partial staged file is gone and its capacity returned.
+    assert service.staging.snapshot().reserved_bytes == 0
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+async def test_failed_digest_removes_staged_file(tmp_path):
+    manifest, origin, service = build_service(tmp_path, budget=BLOCK * 2)
+    origin.fail_with = OriginChecksumMismatch("bad digest")
+    origin.bytes_before_failure = BLOCK
+    spec = manifest.require_block("rp", 0)
+    with pytest.raises(OriginChecksumMismatch):
+        await service.get_block("rp", spec)
+    assert service.staging.snapshot().reserved_bytes == 0
+    assert service.staging.snapshot().entries == 0
+    assert list((tmp_path / "staging").iterdir()) == []
+    # The full block left the origin, so the full block is charged.
+    assert service.ledger.snapshot().used_bytes == BLOCK
+
+
+async def test_staging_refusal_happens_before_origin_and_leaves_near_alone(tmp_path):
+    manifest, origin, service = build_service(tmp_path)
+    service.staging = StagingPool(tmp_path / "small", BLOCK - 1)
+    spec = manifest.require_block("rp", 0)
+    with pytest.raises(StagingExhausted):
+        await service.open_origin("rp", spec)
+    assert origin.calls == []
+    assert service.ledger.snapshot().used_bytes == 0
+    assert service.staging.snapshot().reserved_bytes == 0
+
+    target = tmp_path / "local" / "rp" / spec.filename
+    target.parent.mkdir(parents=True)
+    target.write_bytes(make_bytes("rp:0", BLOCK))
+    payload = await service.get_block("rp", spec)
+    assert payload.source == "near"
+    assert payload.body == make_bytes("rp:0", BLOCK)
 
 
 async def test_near_store_wins_and_costs_nothing(tmp_path):

@@ -139,6 +139,10 @@ async def test_disconnect_does_not_cancel_inflight_fetch(tmp_path):
         # The full block was read from the origin, so it is fully charged.
         assert api.ledger.snapshot().used_bytes == 256 * 1024
         assert api.ledger.snapshot().reserved_bytes == 0
+        # The staged file outlived the disconnecting reader, then went away.
+        await asyncio.sleep(0.05)
+        assert api.staging.snapshot().reserved_bytes == 0
+        assert api.staging_files() == []
 
 
 async def test_shared_failure_is_reported_to_every_waiter(tmp_path):

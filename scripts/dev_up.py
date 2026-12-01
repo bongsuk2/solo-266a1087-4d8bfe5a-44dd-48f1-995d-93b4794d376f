@@ -26,6 +26,12 @@ def main() -> int:
     parser.add_argument(
         "--budget-bytes", type=int, default=4 * 1024 * 1024, help="shared egress quota"
     )
+    parser.add_argument(
+        "--staging-bytes",
+        type=int,
+        default=64 * 1024 * 1024,
+        help="total disk staging capacity in bytes",
+    )
     args = parser.parse_args()
 
     data_root = args.data_root.resolve()
@@ -49,6 +55,8 @@ def main() -> int:
         "GSB_NEAR_ROOT": str(data_root / "local"),
         "GSB_ORIGIN_BASE_URL": f"http://127.0.0.1:{args.origin_port}",
         "GSB_ORIGIN_BUDGET_BYTES": str(args.budget_bytes),
+        "GSB_STAGING_DIR": str(data_root / "staging"),
+        "GSB_STAGING_BUDGET_BYTES": str(args.staging_bytes),
     }
 
     commands = [

@@ -19,11 +19,15 @@ def test_defaults(monkeypatch):
         "GSB_ORIGIN_BASE_URL",
         "GSB_ORIGIN_BUDGET_BYTES",
         "GSB_ORIGIN_TIMEOUT_SECONDS",
+        "GSB_STAGING_DIR",
+        "GSB_STAGING_BUDGET_BYTES",
     ]:
         monkeypatch.delenv(name, raising=False)
     settings = Settings.from_env()
     assert settings.origin_budget_bytes == 4 * 1024 * 1024
     assert settings.origin_base_url == "http://127.0.0.1:9000"
+    assert str(settings.staging_dir) == "/tmp/gsb-staging"
+    assert settings.staging_budget_bytes == 64 * 1024 * 1024
 
 
 def test_env_overrides(monkeypatch):
@@ -32,12 +36,16 @@ def test_env_overrides(monkeypatch):
     monkeypatch.setenv("GSB_ORIGIN_BASE_URL", "http://origin:9000/")
     monkeypatch.setenv("GSB_ORIGIN_BUDGET_BYTES", "12345")
     monkeypatch.setenv("GSB_ORIGIN_TIMEOUT_SECONDS", "2.5")
+    monkeypatch.setenv("GSB_STAGING_DIR", "/tmp/stage-here")
+    monkeypatch.setenv("GSB_STAGING_BUDGET_BYTES", "4096")
     settings = Settings.from_env()
     assert str(settings.manifest_path) == "/tmp/m.json"
     assert str(settings.near_root) == "/tmp/near"
     assert settings.origin_base_url == "http://origin:9000"
     assert settings.origin_budget_bytes == 12345
     assert settings.origin_timeout_seconds == 2.5
+    assert str(settings.staging_dir) == "/tmp/stage-here"
+    assert settings.staging_budget_bytes == 4096
 
 
 @pytest.mark.parametrize(
@@ -45,6 +53,7 @@ def test_env_overrides(monkeypatch):
     [
         ("GSB_ORIGIN_BUDGET_BYTES", "not-a-number"),
         ("GSB_ORIGIN_BUDGET_BYTES", "-1"),
+        ("GSB_STAGING_BUDGET_BYTES", "lots"),
         ("GSB_ORIGIN_TIMEOUT_SECONDS", "0"),
         ("GSB_ORIGIN_TIMEOUT_SECONDS", "later"),
         ("GSB_ORIGIN_BASE_URL", "file:///etc/passwd"),

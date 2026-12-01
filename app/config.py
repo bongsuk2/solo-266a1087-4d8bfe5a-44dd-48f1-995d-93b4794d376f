@@ -15,6 +15,8 @@ DEFAULT_MANIFEST = "/data/manifest.json"
 DEFAULT_NEAR_ROOT = "/data/local"
 DEFAULT_ORIGIN_URL = "http://127.0.0.1:9000"
 DEFAULT_BUDGET_BYTES = 4 * 1024 * 1024
+DEFAULT_STAGING_DIR = "/tmp/gsb-staging"
+DEFAULT_STAGING_BUDGET_BYTES = 64 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
 
@@ -67,6 +69,8 @@ class Settings:
     origin_base_url: str = DEFAULT_ORIGIN_URL
     origin_budget_bytes: int = DEFAULT_BUDGET_BYTES
     origin_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    staging_dir: Path = Path(DEFAULT_STAGING_DIR)
+    staging_budget_bytes: int = DEFAULT_STAGING_BUDGET_BYTES
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -81,5 +85,9 @@ class Settings:
             ),
             origin_timeout_seconds=_env_float(
                 "GSB_ORIGIN_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS, minimum=0.1
+            ),
+            staging_dir=Path(_env("GSB_STAGING_DIR", DEFAULT_STAGING_DIR)),
+            staging_budget_bytes=_env_int(
+                "GSB_STAGING_BUDGET_BYTES", DEFAULT_STAGING_BUDGET_BYTES
             ),
         )

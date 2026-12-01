@@ -18,16 +18,42 @@ from typing import AsyncIterator
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from common.manifest import BackupManifest, BlockSpec, load_manifest
 
 from .budget import EgressLedger
 from .config import Settings
 from .errors import BlockNotFound, RestoreError, RestorePointNotFound
+from .staging import StagingPool
 from .store import NearStore, OriginClient, RestoreService
 
 logger = logging.getLogger(__name__)
+
+
+class _BlockResponse(StreamingResponse):
+    """Streams a block and releases the payload's staging reader on close.
+
+    The payload's own iterator releases on completion, cancellation and
+    disconnect; ``close`` and the background task are idempotent safety nets
+    for the case where the body is never iterated at all.
+    """
+
+    def __init__(self, payload, **kwargs) -> None:
+        if "background" not in kwargs:
+            kwargs["background"] = BackgroundTask(payload.aclose)
+        super().__init__(payload, **kwargs)
+        self._payload = payload
+        self._released = False
+
+    async def close(self) -> None:
+        try:
+            await super().close()
+        finally:
+            if not self._released:
+                self._released = True
+                await self._payload.aclose()
 
 
 @dataclass
@@ -35,6 +61,7 @@ class Runtime:
     settings: Settings
     manifest: BackupManifest
     ledger: EgressLedger
+    staging: StagingPool
     service: RestoreService
 
 
@@ -59,6 +86,7 @@ def build_runtime(
     origin_transport: httpx.AsyncBaseTransport | None = None,
 ) -> Runtime:
     ledger = EgressLedger(settings.origin_budget_bytes)
+    staging = StagingPool(settings.staging_dir, settings.staging_budget_bytes)
     service = RestoreService(
         near_store=NearStore(settings.near_root),
         ledger=ledger,
@@ -67,9 +95,14 @@ def build_runtime(
             timeout_seconds=settings.origin_timeout_seconds,
             transport=origin_transport,
         ),
+        staging=staging,
     )
     return Runtime(
-        settings=settings, manifest=manifest, ledger=ledger, service=service
+        settings=settings,
+        manifest=manifest,
+        ledger=ledger,
+        staging=staging,
+        service=service,
     )
 
 
@@ -95,9 +128,11 @@ def create_app(
         application.state.runtime = runtime
         logger.info(
             "restore API ready: %d restore point(s), budget %d bytes, "
-            "near store %s, origin %s",
+            "staging %d bytes under %s, near store %s, origin %s",
             len(loaded_manifest.restore_points),
             settings.origin_budget_bytes,
+            settings.staging_budget_bytes,
+            settings.staging_dir,
             settings.near_root,
             settings.origin_base_url,
         )
@@ -105,6 +140,7 @@ def create_app(
             yield
         finally:
             application.state.runtime = None
+            runtime.staging.close()
 
     app = FastAPI(
         title="GSB Block Restore API",
@@ -138,8 +174,16 @@ def create_app(
         return {"status": "ok", "origin": rt.settings.origin_base_url}
 
     @app.get("/budget", tags=["ops"])
-    async def budget(request: Request) -> dict[str, int]:
-        return runtime(request).ledger.snapshot().to_dict()
+    async def budget(request: Request) -> dict[str, object]:
+        rt = runtime(request)
+        return {
+            **rt.ledger.snapshot().to_dict(),
+            "staging": rt.staging.snapshot().to_dict(),
+        }
+
+    @app.get("/staging", tags=["ops"])
+    async def staging(request: Request) -> dict[str, int]:
+        return runtime(request).staging.snapshot().to_dict()
 
     @app.get("/restore-points", tags=["restore"])
     async def list_restore_points(request: Request) -> dict[str, object]:
@@ -171,23 +215,37 @@ def create_app(
     )
     async def get_block(
         restore_point: str, block_index: int, request: Request
-    ) -> Response:
+    ) -> StreamingResponse:
         rt = runtime(request)
         spec = block_spec_or_404(rt.manifest, restore_point, block_index)
-        payload = await rt.service.get_block(restore_point, spec)
+
+        # Near blocks are small enough to hold in memory and verify synchronously.
+        near = await rt.service.get_near(restore_point, spec)
+        if near is not None:
+            source, payload = near.source, near
+        else:
+            # Origin blocks must be fully staged and verified before any body
+            # byte is sent.  If that fails, the JSON error above is still
+            # delivered with the right status code; the client never sees a
+            # partial 200.
+            payload = await rt.service.open_origin(restore_point, spec)
+            source = payload.source
+
         budget_remaining = str(rt.ledger.snapshot().remaining_bytes)
-        return Response(
-            content=payload.body,
+        return _BlockResponse(
+            payload,
             media_type="application/octet-stream",
             headers={
-                "Content-Length": str(len(payload.body)),
+                "Content-Length": str(spec.length),
                 "X-Restore-Point": restore_point,
                 "X-Block-Index": str(spec.index),
-                "X-Block-Source": payload.source,
+                "X-Block-Source": source,
                 "X-Block-Sha256": spec.sha256,
                 "X-Budget-Remaining-Bytes": budget_remaining,
             },
         )
+
+    return app
 
     return app
 

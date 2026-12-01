@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import hashlib
 
-from tests.conftest import build_sample, free_port, make_api_server
+from tests.conftest import (
+    build_sample,
+    free_port,
+    make_api_server,
+    wait_for_staging_idle,
+)
 
 
 def digest(body: bytes) -> str:
@@ -29,6 +34,10 @@ async def test_missing_near_block_falls_back_to_origin(sample, api):
         assert int(api.ledger.snapshot().used_bytes) == len(
             sample.blocks[("rp-main", 1)]
         )
+    # The verified staged file is reclaimed once its only reader is done.
+    snapshot = await wait_for_staging_idle(api)
+    assert snapshot.reserved_bytes == 0
+    assert api.staging_files() == []
 
 
 async def test_local_never_backfilled(sample, api):
@@ -124,7 +133,89 @@ async def test_health_and_budget_endpoints(api):
     async with api.client() as client:
         health = await client.get("/healthz")
         budget = await client.get("/budget")
+        staging = await client.get("/staging")
     assert health.status_code == 200
     payload = budget.json()
     assert payload["limit_bytes"] == api.settings.origin_budget_bytes
     assert payload["used_bytes"] == 0
+    assert payload["staging"]["limit_bytes"] == api.settings.staging_budget_bytes
+    assert payload["staging"]["reserved_bytes"] == 0
+    assert staging.json()["entries"] == 0
+
+
+async def test_staging_limit_refuses_origin_but_near_still_served(tmp_path):
+    """No room for one whole block: refusal from origin, near unaffected."""
+    from offsite.main import create_app as create_origin_app
+    from tests.conftest import RunningServer, build_sample, free_port, make_api_server
+
+    sample = build_sample(
+        tmp_path / "data",
+        {"rp": {"blocks": 2, "size": 4096, "missing_local": {1}}},
+    )
+    origin = RunningServer(
+        create_origin_app(root=sample.origin_root, manifest=sample.manifest),
+        free_port(),
+    )
+    await origin.start()
+    api = make_api_server(
+        sample, origin.base_url, free_port(), staging_budget=4095
+    )
+    await api.server.start()
+    try:
+        async with api.client() as client:
+            refused = await client.get("/restore-points/rp/blocks/1")
+            near = await client.get("/restore-points/rp/blocks/0")
+            rechecked = await client.get("/restore-points/rp/blocks/1")
+        assert refused.status_code == 507
+        assert refused.json()["error"]["code"] == "staging_capacity_exhausted"
+        assert refused.json()["error"]["block_bytes"] == 4096
+        assert near.status_code == 200
+        assert near.headers["x-block-source"] == "near"
+        assert near.content == sample.blocks[("rp", 0)]
+        assert rechecked.status_code == 507
+        # Refusal never touches the egress ledger or the staging pool.
+        assert api.ledger.snapshot().used_bytes == 0
+        assert api.staging.snapshot().reserved_bytes == 0
+    finally:
+        await api.server.stop()
+        await origin.stop()
+
+
+async def test_verified_staged_file_is_reclaimed_after_delivery(tmp_path):
+    from offsite.main import create_app as create_origin_app
+    from tests.conftest import RunningServer, build_sample, free_port, make_api_server
+
+    sample = build_sample(
+        tmp_path / "data",
+        {"rp": {"blocks": 1, "size": 1024 * 1024, "missing_local": {0}}},
+    )
+    origin = RunningServer(
+        create_origin_app(root=sample.origin_root, manifest=sample.manifest),
+        free_port(),
+    )
+    await origin.start()
+    # The block is far bigger than the staging ceiling would allow for a
+    # second copy, but one block fits, so it must stream and then be freed.
+    api = make_api_server(
+        sample,
+        origin.base_url,
+        free_port(),
+        budget=1024 * 1024,
+        staging_budget=1024 * 1024,
+    )
+    await api.server.start()
+    try:
+        async with api.client() as client:
+            response = await client.get("/restore-points/rp/blocks/0")
+            second = await client.get("/restore-points/rp/blocks/0")
+            after = (await client.get("/staging")).json()
+        assert response.status_code == 200
+        assert response.content == sample.blocks[("rp", 0)]
+        await wait_for_staging_idle(api)
+        assert api.staging_files() == []
+        # One full block was paid for once; the retry cannot afford another.
+        assert second.status_code == 507
+        assert after["reserved_bytes"] == 0
+    finally:
+        await api.server.stop()
+        await origin.stop()

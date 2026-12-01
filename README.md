@@ -10,7 +10,8 @@
 app/            恢复 API（FastAPI）
   config.py     环境变量配置（清单、近端目录、异地地址、额度）
   budget.py     共享出网额度账本（预留/结算/归还，整块才可回源）
-  store.py      近端校验、异地流式回源、按 (恢复点, 块) 单飞去重
+  store.py      近端校验、异地流式落盘校验、按 (恢复点, 块) 单飞去重
+  staging.py    磁盘暂存池：整块预留、读取者引用计数、校验后发布、落盘清理
   errors.py     错误码 → HTTP 状态映射
   main.py       路由与启动校验
 offsite/        本地 HTTP 异地源（同样的按块协议，可注入断流/坏块故障）
@@ -49,7 +50,8 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 | GET | `/restore-points` | 恢复点列表 |
 | GET | `/restore-points/{rp}` | 恢复点详情（每块的 index/length/sha256/file） |
 | GET | `/restore-points/{rp}/blocks/{index}` | 取一块原始字节 |
-| GET | `/budget` | 当前额度：limit / used / reserved / remaining |
+| GET | `/budget` | 当前额度：limit / used / reserved / remaining，附 `staging` 暂存用量 |
+| GET | `/staging` | 暂存池：limit / used / reserved / remaining / entries |
 | GET | `/healthz` | 存活检查 |
 
 块响应为 `application/octet-stream`，附带头：
@@ -63,7 +65,10 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 | 状态 | code | 含义 |
 | --- | --- | --- |
 | 404 | `restore_point_not_found` / `block_not_found` | 清单里没有该恢复点/块 |
-| 507 | `origin_budget_exhausted` | 余额不足一整块，拒绝新回源 |
+| 507 | `origin_budget_exhausted` | 出网余额不足一整块，拒绝新回源 |
+| 507 | `staging_capacity_exhausted` | 暂存空间不足一整块，拒绝新回源 |
+| 503 | `staging_unavailable` | 暂存目录不可建/不可读 |
+| 500 | `staging_write_failed` | 已读到的异地正文写盘失败 |
 | 502 | `origin_truncated` / `origin_length_mismatch` / `origin_checksum_mismatch` / `origin_unavailable` | 异地数据不可信或不可达，拒绝交付该块 |
 | 504 | `origin_timeout` | 异地超时 |
 
@@ -71,6 +76,21 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 
 **近端优先，校验后才用。** 近端块必须长度与 SHA-256 都和清单一致；缺块、读失败、
 长度不符、摘要不符都会回源。清单同时是恢复点/块序号的唯一白名单，用户输入不会直接拼进文件路径。
+
+**异地块先落盘校验，校验通过才发送正文。** 近端缺块时，异地正文按固定大小流式写入
+暂存文件，接收内存不随块大小增长；长度和 SHA-256 都校验通过后才打开已校验文件并向
+客户端分块发送，发送端同样按固定大小读取。校验失败不发送任何正文，暂存文件清理，
+已读的异地字节按原规则结算。因此大于可用内存的块也能交付。
+
+**同一回源的请求共用一份磁盘暂存。** 并发请求同一 (恢复点, 块) 时只回源一次，
+所有等待者共享同一份已校验暂存文件；每个客户端各有自己的文件描述符，读得慢或断开
+只影响自己，其他客户端仍可独立下载完。
+
+**暂存总字节上限可配置，整块预留。** 每次新回源在访问异地前必须先占足整块
+（`GSB_STAGING_BUDGET_BYTES`）；占不下直接拒绝回源（507），近端照常取块。
+回源结束且所有使用这份暂存的请求都已发完或断开后，才归还空间并删除文件；
+失败的暂存不会被后续请求复用。暂存目录默认 `/tmp/gsb-staging`，使用
+`GSB_STAGING_DIR` 指定，绝不写进只读的恢复介质挂载。
 
 **额度按字节计，整块预留。** 所有请求共用一份额度（`GSB_ORIGIN_BUDGET_BYTES`）。
 回源前必须一次性预留整块字节数，余额不足一整块直接 507，不会先读一点再失败；
@@ -81,6 +101,7 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 - 异地断流/超时：按实际读到的字节数计费，剩余预留归还。
 - 长度超限：只计费清单长度内的字节，剩余归还。
 - 摘要不符：完整读到的一块全部计费（正文确实已出网），但不交付给客户端。
+- 写盘失败/暂存不可用：已读正文照常计费，暂存清理，返回相应错误。
 - 请求被取消：先结算再向上抛，额度不会泄漏。
 
 **同一异地块并发只回源一次，首个请求断开不影响其余。**
@@ -100,6 +121,8 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 | `GSB_ORIGIN_ROOT` | `/data/origin` | 异地根目录（origin 服务） |
 | `GSB_ORIGIN_BASE_URL` | `http://127.0.0.1:9000` | API 回源地址 |
 | `GSB_ORIGIN_BUDGET_BYTES` | `4194304` | 本轮共享出网额度（字节） |
+| `GSB_STAGING_DIR` | `/tmp/gsb-staging` | 异地块暂存目录（建议在容器临时盘上） |
+| `GSB_STAGING_BUDGET_BYTES` | `67108864` | 暂存总字节上限；新回源须能占足一整块 |
 | `GSB_ORIGIN_TIMEOUT_SECONDS` | `30` | 异地请求超时 |
 | `GSB_ORIGIN_ALLOW_FAULTS` | `0` | 异地源是否接受 `?fault=truncate` / `?fault=corrupt` |
 | `GSB_ORIGIN_FAULT` | 空 | 异地源对**所有**块请求注入故障：`corrupt` 或 `truncate:<字节数>` |
@@ -116,7 +139,8 @@ python -m pytest -q
 
 覆盖：清单解析与路径逃逸、额度账本、近端缺块/坏长度/坏摘要回源、
 整块额度门槛和中途余额不足、近端在额度耗尽时仍可读、异地断流/坏块计费与归还、
-同块并发只回源一次、发起请求断开后其余等待者仍成功、共享失败传播、compose/镜像配置。
+暂存整块预留与放不下时拒绝回源、校验通过才发送、暂存随最后一个读取者释放并删除、
+同块并发只回源一次且共用一份暂存、慢读/断开互不影响、共享失败传播、compose/镜像配置。
 集成测试会起真实 uvicorn 服务，因此断连、流中断都是真的走 TCP。
 
 ## 故障演练

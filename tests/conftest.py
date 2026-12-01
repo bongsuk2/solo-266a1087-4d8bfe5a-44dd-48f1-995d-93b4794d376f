@@ -197,12 +197,26 @@ class ApiHandle:
     def ledger(self):
         return self.runtime.ledger
 
+    @property
+    def staging(self):
+        return self.runtime.staging
+
+    def staging_files(self) -> list[Path]:
+        root = self.settings.staging_dir
+        return sorted(root.iterdir()) if root.exists() else []
+
     def client(self, **kwargs) -> httpx.AsyncClient:
         return httpx.AsyncClient(base_url=self.base_url, timeout=30.0, **kwargs)
 
 
 def make_api_server(
-    sample: SampleData, origin_url: str, port: int, *, budget: int = 64 * 1024
+    sample: SampleData,
+    origin_url: str,
+    port: int,
+    *,
+    budget: int = 64 * 1024,
+    staging_budget: int = 16 * 1024 * 1024,
+    staging_dir: Path | None = None,
 ) -> ApiHandle:
     settings = Settings(
         manifest_path=sample.manifest_path,
@@ -210,6 +224,8 @@ def make_api_server(
         origin_base_url=origin_url,
         origin_budget_bytes=budget,
         origin_timeout_seconds=10.0,
+        staging_dir=staging_dir or (sample.root / "staging"),
+        staging_budget_bytes=staging_budget,
     )
     app = create_app(settings=settings, manifest=sample.manifest)
     return ApiHandle(
@@ -233,3 +249,20 @@ async def get_block(
     return await client.get(
         f"/restore-points/{restore_point}/blocks/{index}", **kwargs
     )
+
+
+async def wait_for_staging_idle(api: ApiHandle, *, timeout: float = 2.0):
+    """Wait until every staged reader has been released and files removed.
+
+    The server finishes a response body just after the client has read it, so
+    the final release can trail the last byte by a scheduling tick.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    snapshot = api.staging.snapshot()
+    while loop.time() < deadline:
+        snapshot = api.staging.snapshot()
+        if snapshot.reserved_bytes == 0 and snapshot.entries == 0:
+            break
+        await asyncio.sleep(0.01)
+    return snapshot

@@ -41,6 +41,27 @@ class QuotaExhausted(RestoreError):
     code = "origin_budget_exhausted"
 
 
+class StagingExhausted(RestoreError):
+    """The staging pool cannot reserve one whole block for a new fetch."""
+
+    status_code = 507
+    code = "staging_capacity_exhausted"
+
+
+class StagingUnavailable(RestoreError):
+    """The staging area itself is unusable (cannot create or open files)."""
+
+    status_code = 503
+    code = "staging_unavailable"
+
+
+class StagingWriteFailed(RestoreError):
+    """Writing the verified origin stream to staging failed."""
+
+    status_code = 500
+    code = "staging_write_failed"
+
+
 class OriginUnavailable(RestoreError):
     status_code = 502
     code = "origin_unavailable"

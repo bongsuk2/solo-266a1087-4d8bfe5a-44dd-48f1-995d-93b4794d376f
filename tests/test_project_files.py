@@ -21,6 +21,8 @@ def test_compose_file_parses_and_declares_services():
     assert "GSB_ORIGIN_ROOT" in origin
     assert "GSB_ORIGIN_BASE_URL" in api
     assert "GSB_ORIGIN_BUDGET_BYTES" in api
+    assert api["GSB_STAGING_DIR"] == "/tmp/gsb-staging"
+    assert "GSB_STAGING_BUDGET_BYTES" in api
 
 
 def test_sample_manifest_is_valid_and_matches_files():
